@@ -128,13 +128,61 @@ pub(crate) fn app_name(h: HWND) -> String {
     }
 }
 
+thread_local! {
+    /// Windows' own icons (WM_GETICON answers) by window, with when they were asked last.
+    static WINDOW_ICONS: std::cell::RefCell<std::collections::HashMap<isize, (HICON, std::time::Instant)>> = Default::default();
+    /// Windows asked and not answered yet, with when.
+    static ASKED: std::cell::RefCell<std::collections::HashMap<isize, std::time::Instant>> = Default::default();
+}
+
+const ICON_KINDS: [u32; 3] = [ICON_SMALL2, ICON_SMALL, ICON_BIG];
+
+/// Ask window `k` for its icon of kind `ICON_KINDS[idx]` without waiting: the answer comes
+/// to `icon_answer` whenever the app gets to it (a frozen app just never answers).
+unsafe fn ask_icon(k: isize, idx: usize) {
+    ASKED.with(|a| a.borrow_mut().insert(k, std::time::Instant::now()));
+    let _ = SendMessageCallbackW(HWND(k as *mut _), WM_GETICON, WPARAM(ICON_KINDS[idx] as usize), LPARAM(0), Some(icon_answer), k as usize * 4 + idx);
+}
+
+unsafe extern "system" fn icon_answer(_: HWND, _: u32, data: usize, res: LRESULT) {
+    let (k, idx) = ((data / 4) as isize, data % 4);
+    if res.0 == 0 {
+        if idx + 1 < ICON_KINDS.len() {
+            ask_icon(k, idx + 1);
+        } else {
+            ASKED.with(|a| a.borrow_mut().remove(&k));
+            // None of its own: remember that too, so it isn't asked on every redraw.
+            WINDOW_ICONS.with(|c| c.borrow_mut().insert(k, (HICON::default(), std::time::Instant::now())));
+        }
+        return;
+    }
+    ASKED.with(|a| a.borrow_mut().remove(&k));
+    let icon = HICON(res.0 as *mut _);
+    let before = WINDOW_ICONS.with(|c| c.borrow_mut().insert(k, (icon, std::time::Instant::now())));
+    if before.map(|(i, _)| i) != Some(icon) {
+        let _ = PostMessageW(crate::MAIN_HWND_get(), crate::WM_REFRESH_BARS, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// A window's icon. Never waits for the window's app: what it answered last (asked again now
+/// and then, in the background), or its class / Store icon until it has answered.
 pub(crate) fn window_icon(h: HWND) -> HICON {
+    use std::time::Duration;
     unsafe {
-        let mut res: usize = 0;
-        for kind in [ICON_SMALL2, ICON_SMALL, ICON_BIG] {
-            let _ = SendMessageTimeoutW(h, WM_GETICON, WPARAM(kind as usize), LPARAM(0), SMTO_ABORTIFHUNG, 50, Some(&mut res));
-            if res != 0 {
-                return HICON(res as *mut _);
+        let k = h.0 as isize;
+        let cached = WINDOW_ICONS.with(|c| c.borrow().get(&k).copied());
+        let stale = cached.map_or(true, |(_, at)| at.elapsed() > Duration::from_secs(10));
+        let waiting = ASKED.with(|a| a.borrow().get(&k).is_some_and(|at| at.elapsed() < Duration::from_secs(10)));
+        if stale && !waiting {
+            if WINDOW_ICONS.with(|c| c.borrow().len()) > 400 {
+                WINDOW_ICONS.with(|c| c.borrow_mut().retain(|k, _| IsWindow(HWND(*k as *mut _)).as_bool()));
+                ASKED.with(|a| a.borrow_mut().retain(|k, _| IsWindow(HWND(*k as *mut _)).as_bool()));
+            }
+            ask_icon(k, 0);
+        }
+        if let Some((icon, _)) = cached {
+            if !icon.is_invalid() {
+                return icon;
             }
         }
         let c = GetClassLongPtrW(h, GCLP_HICONSM);

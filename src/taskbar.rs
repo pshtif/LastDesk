@@ -70,7 +70,7 @@ pub fn hide_all() {
     for h in tray_windows() {
         unsafe {
             if IsWindowVisible(h).as_bool() {
-                let _ = ShowWindow(h, SW_HIDE);
+                let _ = ShowWindowAsync(h, SW_HIDE);
             }
         }
     }
@@ -79,7 +79,7 @@ pub fn hide_all() {
 pub fn show_all() {
     for h in tray_windows() {
         unsafe {
-            let _ = ShowWindow(h, SW_SHOWNA);
+            let _ = ShowWindowAsync(h, SW_SHOWNA);
         }
     }
 }
@@ -91,7 +91,7 @@ pub fn hide_secondary() {
     for h in tray_windows() {
         unsafe {
             if crate::win::class_name(h) == "Shell_SecondaryTrayWnd" && IsWindowVisible(h).as_bool() {
-                let _ = ShowWindow(h, SW_HIDE);
+                let _ = ShowWindowAsync(h, SW_HIDE);
             }
         }
     }
@@ -101,7 +101,7 @@ pub fn hide_secondary() {
 pub fn peek() {
     if let Some(t) = primary_tray() {
         unsafe {
-            let _ = ShowWindow(t, SW_SHOWNA);
+            let _ = ShowWindowAsync(t, SW_SHOWNA);
         }
     }
 }

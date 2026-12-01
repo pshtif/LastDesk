@@ -95,6 +95,10 @@ pub struct Config {
     pub win_key_start: bool,
     /// Plugins turned on (their ids; see plugins.rs).
     pub plugins: Vec<String>,
+    /// Tray icons kept in the panel instead of the bar (see tray::Item::key).
+    pub tray_hidden: Vec<String>,
+    /// Order of the tray icons in the bar (ones not listed come after, as they appear).
+    pub tray_order: Vec<String>,
     pub errors: Vec<String>,
 }
 
@@ -206,6 +210,17 @@ fn bool_of(v: &str) -> Option<bool> {
     }
 }
 
+/// A comma-separated list (lowercase, no duplicates).
+fn list_of(val: &str) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    for x in val.split(',').map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()) {
+        if !v.contains(&x) {
+            v.push(x);
+        }
+    }
+    v
+}
+
 pub fn parse(text: &str) -> Config {
     let mut c = Config {
         remove_empty: false,
@@ -231,6 +246,8 @@ pub fn parse(text: &str) -> Config {
         memory: false,
         win_key_start: false,
         plugins: Vec::new(),
+        tray_hidden: Vec::new(),
+        tray_order: Vec::new(),
         errors: Vec::new(),
     };
     let mut section = String::new();
@@ -339,6 +356,8 @@ pub fn parse(text: &str) -> Config {
                 }
                 v
             }),
+            ("tray", "hidden") => c.tray_hidden = list_of(val),
+            ("tray", "order") => c.tray_order = list_of(val),
             ("pinned_apps", app) => c.pinned_apps.push(app.trim_end_matches(".exe").to_string()),
             ("launchers", name) if !val.is_empty() => c.launchers.push(Launcher::parse(name, val)),
             ("rules", app) => {
@@ -409,6 +428,10 @@ pub fn render(c: &Config) -> String {
     s.push_str("[plugins]\n");
     s.push_str("# Plugins turned on (their ids), from the plugins folder next to lastdesk.exe.\n");
     s.push_str(&format!("enabled = {}\n\n", c.plugins.join(", ")));
+    s.push_str("[tray]\n");
+    s.push_str("# Tray icons by app (exe name; \"app:2\" for an app's second icon). Hidden ones are in the\n# panel the arrow beside the icons opens; drag icons between it and the bar.\n");
+    s.push_str(&format!("hidden = {}\n", c.tray_hidden.join(", ")));
+    s.push_str(&format!("order = {}\n\n", c.tray_order.join(", ")));
     s.push_str("[pinned_apps]\n");
     s.push_str("# Apps shown on every workspace. One exe name per line (without .exe), e.g. spotify\n");
     for a in &c.pinned_apps {
@@ -482,6 +505,12 @@ mod tests {
         assert!(on_back.plugins == ["tailscale"] && on_back.win_key_start && on_back.memory && on_back.errors.is_empty());
         assert_eq!(back.pinned_apps, vec!["spotify".to_string()]);
         assert_eq!((back.rules[0].monitor, back.rules[0].workspace), (1, 2));
+        // Tray icons hidden / their order: kept, lowercase, without duplicates.
+        let t = parse("[tray]\nhidden = OneDrive, steam:2, onedrive\norder = discord, spotify\n");
+        assert!(t.errors.is_empty(), "{:?}", t.errors);
+        let tb = parse(&render(&t));
+        assert_eq!(tb.tray_hidden, vec!["onedrive".to_string(), "steam:2".to_string()]);
+        assert_eq!(tb.tray_order, vec!["discord".to_string(), "spotify".to_string()]);
     }
 
     #[test]

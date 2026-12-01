@@ -19,7 +19,9 @@ mod asus;
 mod bar;
 mod cloak;
 mod config;
+mod foreign;
 mod guard;
+mod hang;
 mod keyboard;
 mod launcher;
 mod layout;
@@ -32,6 +34,7 @@ mod settings;
 mod status;
 mod taskbar;
 mod tray;
+mod trayflyout;
 mod tweaks;
 mod ui;
 mod win;
@@ -61,6 +64,10 @@ use win::{hwnd_key, key_hwnd, Monitor};
 const WM_TRAY: u32 = WM_APP + 1;
 /// Sent by `lastdesk.exe --settings` to the running instance.
 const WM_OPEN_SETTINGS: u32 = WM_APP + 3;
+/// A window worker had to hide a window with SW_HIDE instead of cloaking it (lparam: its key).
+const WM_HIDDEN_PLAIN: u32 = WM_APP + 20;
+/// Something the bars show changed off the UI thread (tray icons, a window's icon): refresh soon.
+pub(crate) const WM_REFRESH_BARS: u32 = WM_APP + 21;
 const HK_FOCUS: i32 = 1; // ids 1..=9
 const HK_MOVE: i32 = 101; // ids 101..=109
 const HK_PIN: i32 = 200;
@@ -97,7 +104,6 @@ struct MonState {
 struct App {
     main: HWND,
     osd: HWND,
-    cloaker: Cloaker,
     monitors: Vec<Monitor>,
     mons: Vec<MonState>,
     methods: HashMap<isize, Method>,
@@ -173,7 +179,7 @@ fn monitor_labels(n: usize) -> Vec<String> {
 }
 
 /// Restore windows recorded by a previous run that didn't exit cleanly.
-fn recover_from_file(cloaker: &Cloaker) {
+fn recover_from_file() {
     let path = state_path();
     if let Ok(text) = std::fs::read_to_string(&path) {
         for line in text.lines() {
@@ -182,7 +188,7 @@ fn recover_from_file(cloaker: &Cloaker) {
             let Ok(k) = k.parse::<isize>() else { continue };
             let h = key_hwnd(k);
             if unsafe { IsWindow(h).as_bool() } {
-                cloaker.show(h, if m == "H" { Method::Hide } else { Method::Cloak });
+                foreign::show(h, if m == "H" { Method::Hide } else { Method::Cloak });
             }
         }
     }
@@ -309,8 +315,8 @@ impl App {
     }
 
     fn hide(&mut self, h: HWND) {
-        let m = self.cloaker.hide(h);
-        self.methods.insert(hwnd_key(h), m);
+        foreign::hide(h, |k| foreign::notify_main(WM_HIDDEN_PLAIN, 0, k));
+        self.methods.insert(hwnd_key(h), Method::Cloak); // told otherwise (WM_HIDDEN_PLAIN) if it had to fall back
     }
 
     fn show(&mut self, k: isize) -> Option<HWND> {
@@ -319,7 +325,7 @@ impl App {
         if unsafe { !IsWindow(h).as_bool() } {
             return None;
         }
-        self.cloaker.show(h, m);
+        foreign::show(h, m);
         Some(h)
     }
 
@@ -816,7 +822,8 @@ impl App {
                 SW_SHOWMINIMIZED => SW_SHOWMINNOACTIVE.0 as u32,
                 _ => SW_SHOWNOACTIVATE.0 as u32,
             };
-            let _ = SetWindowPlacement(h, &wp);
+            // Waits for the window's app: done by its worker (see foreign.rs).
+            foreign::set_placement(h, wp);
         }
     }
 
@@ -1324,6 +1331,7 @@ fn mask_alt() {
 }
 
 unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let _in = hang::enter("main window", msg);
     match msg {
         WM_HOTKEY => {
             mask_alt();
@@ -1367,6 +1375,20 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
             LRESULT(0)
         }
+        WM_HIDDEN_PLAIN => {
+            let k = lp.0;
+            with_app(|app| {
+                if app.mons.iter().any(|ms| ms.hidden.iter().any(|ws| ws.contains(&k))) {
+                    app.methods.insert(k, Method::Hide);
+                    app.save();
+                }
+            });
+            LRESULT(0)
+        }
+        WM_REFRESH_BARS => {
+            SetTimer(hwnd, BAR_TIMER, 60, None);
+            LRESULT(0)
+        }
         WM_SETTINGCHANGE => {
             // Explorer may show its taskbars again after a settings / policy change: check
             // once it has settled (the clock timer would catch it too, but later).
@@ -1382,16 +1404,23 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             // Monitors changed: show everything, then re-apply the remembered layout to
             // whatever monitors exist now (a reconnected monitor gets its workspaces back).
             with_app(|app| {
+                hang::step("monitors changed: close overview, remove bars");
                 app.overview_close();
                 app.bars_destroy();
                 let saved = layout::load();
                 app.layout_frozen = true;
+                hang::step("monitors changed: show all windows");
                 app.reveal_all();
+                hang::step("monitors changed: read monitors");
                 app.rebuild_monitors();
                 app.layout_frozen = false;
+                hang::step("monitors changed: restore layout");
                 app.apply_layout(saved);
+                hang::step("monitors changed: create bars");
                 app.bars_create();
+                hang::step("monitors changed: hide Windows taskbar");
                 app.taskbar_enforce();
+                hang::step("monitors changed: done");
             });
             LRESULT(0)
         }
@@ -1515,6 +1544,9 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 app.layout_frozen = true;
                 app.reveal_all();
             });
+            // The windows are shown by their workers: let them finish (an app that doesn't answer
+            // in time is left to it; LastDesk mustn't hang on the way out either).
+            foreign::flush(std::time::Duration::from_secs(5));
             LRESULT(0)
         }
         WM_DESTROY => {
@@ -1530,6 +1562,9 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 let nid = tray_data(app.main);
                 let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
             });
+            // The windows are shown by their workers: let them finish (an app that doesn't answer
+            // in time is left to it; LastDesk mustn't hang on the way out either).
+            foreign::flush(std::time::Duration::from_secs(5));
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -1588,6 +1623,7 @@ unsafe extern "system" fn win_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id
     if id_object != OBJID_WINDOW.0 || hwnd.is_invalid() {
         return;
     }
+    let _in = hang::enter("window event", event);
     if event == EVENT_SYSTEM_FOREGROUND {
         let root = GetAncestor(hwnd, GA_ROOT);
         with_app(|app| app.on_foreground(if root.is_invalid() { hwnd } else { root }));
@@ -1698,8 +1734,8 @@ fn main() {
             return;
         }
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        trace("com"); let cloaker = Cloaker::new(); trace("cloaker");
-        recover_from_file(&cloaker);
+        trace("com");
+        recover_from_file();
         taskbar::recover();
         trace("recovered");
 
@@ -1772,6 +1808,7 @@ fn main() {
 
         let main = CreateWindowExW(WINDOW_EX_STYLE(0), w!("LastDeskMain"), w!("LastDesk"), WS_OVERLAPPED, 0, 0, 0, 0, None, None, hinst, None).unwrap();
         MAIN_HWND.store(main.0 as isize, std::sync::atomic::Ordering::Relaxed);
+        hang::watch(main);
         let osd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
             w!("LastDeskOSD"),
@@ -1787,7 +1824,6 @@ fn main() {
         let mut app = App {
             main,
             osd,
-            cloaker,
             monitors: Vec::new(),
             mons: Vec::new(),
             methods: HashMap::new(),

@@ -6,8 +6,13 @@
 //! the icons, and forward every message to Explorer's real tray too. Explorer therefore keeps
 //! a complete copy (and handles balloons/toasts): if LastDesk goes away nothing is lost.
 //! Messages that aren't icon updates (app bar requests etc.) are passed to Explorer unchanged.
+//!
+//! The tray window lives on a thread of its own: passing messages on to Explorer waits for
+//! Explorer (and apps wait for the tray), so none of that may happen on LastDesk's UI thread.
+//! The icons are shared under a lock that is never held while waiting for anyone.
 
-use std::cell::RefCell;
+use std::sync::Mutex;
+use std::time::Duration;
 
 use windows::core::w;
 use windows::Win32::Foundation::*;
@@ -39,6 +44,18 @@ pub struct Icon {
     pub tip: String,
     version: u32,
     hidden: bool,
+    /// The app it belongs to (exe name, lowercase).
+    exe: String,
+}
+
+/// A visible icon, as the bar and the panel show it.
+pub struct Item {
+    pub hwnd: u32,
+    pub uid: u32,
+    pub icon: HICON,
+    /// What it's remembered by (hidden / order in the config): the app's exe name, and for an
+    /// app's second, third… icon "exe:2", "exe:3"… (in the order the app added them).
+    pub key: String,
 }
 
 impl Drop for Icon {
@@ -58,8 +75,22 @@ struct State {
     taskbar_created: u32,
 }
 
-thread_local! {
-    static TRAY: RefCell<Option<State>> = const { RefCell::new(None) };
+// Window and icon handles are plain handles, usable from any thread.
+unsafe impl Send for State {}
+
+static TRAY: Mutex<Option<State>> = Mutex::new(None);
+
+fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
+    TRAY.lock().ok().and_then(|mut s| s.as_mut().map(f))
+}
+
+/// Our own requests to the tray thread (registered: above the range passed on to Explorer).
+fn quit_msg() -> u32 {
+    unsafe { RegisterWindowMessageW(w!("LastDesk.TrayQuit")) }
+}
+
+fn raise_msg() -> u32 {
+    unsafe { RegisterWindowMessageW(w!("LastDesk.TrayRaise")) }
 }
 
 #[derive(Clone, Copy)]
@@ -150,6 +181,7 @@ fn handle_notify(state: &mut State, msg: u32, nid: &Nid) -> bool {
                 tip: String::new(),
                 version: 0,
                 hidden: false,
+                exe: crate::overview::app_name(HWND(nid.hwnd() as usize as *mut _)).to_lowercase(),
             };
             apply(&mut icon, nid);
             state.icons.push(icon);
@@ -199,6 +231,7 @@ fn explorer_tray() -> Option<HWND> {
     out
 }
 
+/// Pass a message on to Explorer's tray (on the tray thread: this may wait for Explorer).
 fn forward(msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let Some(ex) = explorer_tray() else { return LRESULT(0) };
     unsafe {
@@ -213,13 +246,23 @@ fn forward(msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     }
 }
 
+/// Tell the UI thread to refresh the bars.
 fn changed(main: HWND) {
     unsafe {
-        SetTimer(main, crate::BAR_TIMER, 60, None);
+        let _ = PostMessageW(main, crate::WM_REFRESH_BARS, WPARAM(0), LPARAM(0));
     }
 }
 
 unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg >= 0xC000 && msg == quit_msg() {
+        let _ = DestroyWindow(hwnd);
+        PostQuitMessage(0);
+        return LRESULT(0);
+    }
+    if msg >= 0xC000 && msg == raise_msg() {
+        raise(hwnd);
+        return LRESULT(0);
+    }
     match msg {
         WM_COPYDATA => {
             let cds = &*(lp.0 as *const COPYDATASTRUCT);
@@ -231,12 +274,10 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 let _ = forward(msg, wp, lp);
                 if sig == SIGNATURE {
                     let nid = Nid(&data[8..]);
-                    let result = TRAY.with(|t| {
-                        t.try_borrow_mut().ok().and_then(|mut s| s.as_mut().map(|s| {
-                            let r = handle_notify(s, nim, &nid);
-                            changed(s.main);
-                            r
-                        }))
+                    let result = with_state(|s| {
+                        let r = handle_notify(s, nim, &nid);
+                        changed(s.main);
+                        r
                     });
                     return LRESULT(result.unwrap_or(true) as isize);
                 }
@@ -257,30 +298,48 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     }
 }
 
-/// Become the tray apps talk to. Apps are asked to re-register their icons.
+/// Become the tray apps talk to (a window on the tray thread). Apps are asked to re-register
+/// their icons.
 pub fn create(main: HWND) {
-    if TRAY.with(|t| t.borrow().is_some()) {
+    if active() {
         return;
     }
-    unsafe {
+    let main = main.0 as isize;
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let spawned = std::thread::Builder::new().name("tray".into()).spawn(move || unsafe {
         let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
         let class = WNDCLASSW { lpfnWndProc: Some(tray_proc), hInstance: hinst, lpszClassName: w!("Shell_TrayWnd"), ..Default::default() };
         RegisterClassW(&class);
         let Ok(hwnd) = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, w!("Shell_TrayWnd"), w!(""), WS_POPUP, 0, 0, 0, 0, None, None, hinst, None) else {
+            let _ = tx.send(());
             return;
         };
         let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
-        TRAY.with(|t| *t.borrow_mut() = Some(State { hwnd, main, icons: Vec::new(), taskbar_created }));
+        if let Ok(mut t) = TRAY.lock() {
+            *t = Some(State { hwnd, main: HWND(main as *mut _), icons: Vec::new(), taskbar_created });
+        }
         raise(hwnd);
         let _ = PostMessageW(HWND_BROADCAST, taskbar_created, WPARAM(0), LPARAM(0));
+        let _ = tx.send(());
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    });
+    if spawned.is_ok() {
+        // Creating our own window doesn't wait on anyone; this is only so `active()` is right
+        // as soon as this returns.
+        let _ = rx.recv_timeout(Duration::from_secs(2));
     }
 }
 
 pub fn destroy() {
-    let st = TRAY.with(|t| t.borrow_mut().take());
+    let st = TRAY.lock().ok().and_then(|mut t| t.take());
     if let Some(s) = st {
         unsafe {
-            let _ = DestroyWindow(s.hwnd);
+            // The tray thread closes its window and ends (it may be waiting for Explorer).
+            let _ = PostMessageW(s.hwnd, quit_msg(), WPARAM(0), LPARAM(0));
         }
         // Icons stay valid in Explorer (everything was forwarded).
     }
@@ -301,54 +360,67 @@ fn raise(hwnd: HWND) {
 /// Periodic check: drop icons of dead apps; if Explorer's tray got ahead of ours (Explorer
 /// restarted, z-order change) take the lead back and ask apps to re-send their icons.
 pub fn maintain() {
-    let info = TRAY.with(|t| {
-        t.try_borrow_mut().ok().and_then(|mut s| {
-            s.as_mut().map(|s| {
-                let before = s.icons.len();
-                s.icons.retain(|i| unsafe { IsWindow(HWND(i.hwnd as usize as *mut _)).as_bool() });
-                if s.icons.len() != before {
-                    changed(s.main);
-                }
-                crate::trace(&format!("tray icons: {} ({} visible)", s.icons.len(), s.icons.iter().filter(|i| !i.hidden && !i.icon.is_invalid()).count()));
-                (s.hwnd, s.taskbar_created)
-            })
-        })
+    let info = with_state(|s| {
+        let before = s.icons.len();
+        s.icons.retain(|i| unsafe { IsWindow(HWND(i.hwnd as usize as *mut _)).as_bool() });
+        if s.icons.len() != before {
+            changed(s.main);
+        }
+        crate::trace(&format!("tray icons: {} ({} visible)", s.icons.len(), s.icons.iter().filter(|i| !i.hidden && !i.icon.is_invalid()).count()));
+        (s.hwnd, s.taskbar_created)
     });
     let Some((hwnd, tc)) = info else { return };
     unsafe {
         let first = FindWindowW(w!("Shell_TrayWnd"), None).unwrap_or_default();
         if first != hwnd {
-            raise(hwnd);
+            // Moved by the tray thread (it owns the window).
+            let _ = PostMessageW(hwnd, raise_msg(), WPARAM(0), LPARAM(0));
             let _ = PostMessageW(HWND_BROADCAST, tc, WPARAM(0), LPARAM(0));
         }
     }
 }
 
 pub fn active() -> bool {
-    TRAY.with(|t| t.borrow().is_some())
+    TRAY.lock().map(|t| t.is_some()).unwrap_or(false)
 }
 
-/// Visible icons: (owner hwnd, uid, icon, tip).
-pub fn icons() -> Vec<(u32, u32, HICON, String)> {
-    TRAY.with(|t| {
-        t.borrow()
-            .as_ref()
-            .map(|s| s.icons.iter().filter(|i| !i.hidden && !i.icon.is_invalid()).map(|i| (i.hwnd, i.uid, i.icon, i.tip.clone())).collect())
-            .unwrap_or_default()
-    })
+/// Visible icons, in the order they were added.
+pub fn icons() -> Vec<Item> {
+    let Ok(t) = TRAY.lock() else { return Vec::new() };
+    let Some(s) = t.as_ref() else { return Vec::new() };
+    {
+        s.icons
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| !i.hidden && !i.icon.is_invalid())
+            .map(|(n, i)| {
+                let base = if i.exe.is_empty() { "unknown".to_string() } else { i.exe.clone() };
+                let nth = s.icons[..n].iter().filter(|o| o.exe == i.exe).count();
+                Item { hwnd: i.hwnd, uid: i.uid, icon: i.icon, key: if nth == 0 { base } else { format!("{base}:{}", nth + 1) } }
+            })
+            .collect()
+    }
+}
+
+/// The visible icons in the bar's order (`order` first, the rest as they came) and the hidden
+/// ones (in `hidden`), apart.
+pub fn split(hidden: &[String], order: &[String]) -> (Vec<Item>, Vec<Item>) {
+    let (hid, mut shown): (Vec<Item>, Vec<Item>) = icons().into_iter().partition(|i| hidden.contains(&i.key));
+    shown.sort_by_key(|i| order.iter().position(|k| *k == i.key).unwrap_or(usize::MAX));
+    (shown, hid)
 }
 
 pub fn tip(hwnd: u32, uid: u32) -> String {
-    TRAY.with(|t| {
-        t.borrow().as_ref().and_then(|s| s.icons.iter().find(|i| i.hwnd == hwnd && i.uid == uid).map(|i| i.tip.clone())).unwrap_or_default()
-    })
+    with_state(|s| s.icons.iter().find(|i| i.hwnd == hwnd && i.uid == uid).map(|i| i.tip.clone())).flatten().unwrap_or_default()
 }
 
 /// Deliver a mouse action to the app the way Explorer does.
 pub fn click(hwnd: u32, uid: u32, kind: Click, at: POINT) {
-    let Some((callback, version)) = TRAY.with(|t| {
-        t.borrow().as_ref().and_then(|s| s.icons.iter().find(|i| i.hwnd == hwnd && i.uid == uid).map(|i| (i.callback, i.version)))
-    }) else { return };
+    let Some((callback, version)) =
+        with_state(|s| s.icons.iter().find(|i| i.hwnd == hwnd && i.uid == uid).map(|i| (i.callback, i.version))).flatten()
+    else {
+        return;
+    };
     if callback == 0 {
         return;
     }

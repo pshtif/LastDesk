@@ -13,7 +13,7 @@ use windows::core::{GUID, HRESULT};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::System::Com::{CoCreateInstance, IServiceProvider, CLSCTX_ALL};
-use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE, SW_SHOWNA};
+use windows::Win32::UI::WindowsAndMessaging::{IsWindowVisible, ShowWindowAsync, SW_HIDE, SW_SHOWNA};
 use windows::core::Interface;
 
 const CLSID_IMMERSIVE_SHELL: GUID = GUID::from_u128(0xC2F03A33_21F5_47FA_B4BB_156362A2F239);
@@ -84,23 +84,21 @@ impl Cloaker {
             if self.set_cloak(hwnd, true) {
                 Method::Cloak
             } else {
-                let _ = ShowWindow(hwnd, SW_HIDE);
+                let _ = ShowWindowAsync(hwnd, SW_HIDE);
                 Method::Hide
             }
         }
     }
 
+    /// Show a window hidden by `hide`. Works out the state itself too (the recorded method may
+    /// not have reached LastDesk yet): uncloaks a cloaked window, shows a hidden one.
     pub fn show(&self, hwnd: HWND, method: Method) {
         unsafe {
-            match method {
-                Method::Cloak => {
-                    if !self.set_cloak(hwnd, false) {
-                        let _ = ShowWindow(hwnd, SW_SHOWNA);
-                    }
-                }
-                Method::Hide => {
-                    let _ = ShowWindow(hwnd, SW_SHOWNA);
-                }
+            if method == Method::Cloak || is_cloaked(hwnd) {
+                let _ = self.set_cloak(hwnd, false);
+            }
+            if !IsWindowVisible(hwnd).as_bool() {
+                let _ = ShowWindowAsync(hwnd, SW_SHOWNA);
             }
         }
     }

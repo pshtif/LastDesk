@@ -7,13 +7,59 @@
 //! from the menu, a close request from the installer, signing out or shutting down all write
 //! it), the guard starts LastDesk again; the new instance starts its own guard. A crash loop is
 //! stopped: after 3 restarts within 2 minutes the guard gives up and says so.
+//!
+//! It also checks that LastDesk still answers: frozen for about 45 s in a row, it is ended
+//! (hang.log notes it, and LastDesk's own watchdog has noted where it was stuck) and so
+//! restarted like after a crash.
 
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use windows::Win32::Foundation::CloseHandle;
-use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE};
+use windows::core::w;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, LPARAM, WAIT_OBJECT_0, WPARAM};
+use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE};
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId, SendMessageTimeoutW, SMTO_NORMAL, WM_NULL};
+
+/// Checks in a row without an answer before LastDesk counts as frozen (each check is a 10 s
+/// wait plus a 5 s ping).
+const FROZEN_CHECKS: u32 = 3;
+
+/// Whether LastDesk `pid` answers a ping on its main window within 5 s (no window yet or
+/// any more: counts as answering).
+fn answers(pid: u32) -> bool {
+    unsafe {
+        let Ok(main) = FindWindowW(w!("LastDeskMain"), None) else { return true };
+        let mut owner = 0u32;
+        GetWindowThreadProcessId(main, Some(&mut owner));
+        if owner != pid {
+            return true;
+        }
+        let mut res = 0usize;
+        SendMessageTimeoutW(main, WM_NULL, WPARAM(0), LPARAM(0), SMTO_NORMAL, 5000, Some(&mut res)).0 != 0
+    }
+}
+
+/// Wait until `pid` ends; end it if it stays frozen.
+unsafe fn wait_or_end_frozen(h: HANDLE, pid: u32) {
+    let mut missed = 0;
+    loop {
+        if WaitForSingleObject(h, 10_000) == WAIT_OBJECT_0 {
+            return;
+        }
+        if answers(pid) {
+            missed = 0;
+            continue;
+        }
+        missed += 1;
+        if missed >= FROZEN_CHECKS {
+            crate::hang::log("guard: LastDesk stopped responding, ending it so it restarts");
+            let _ = TerminateProcess(h, 1);
+            WaitForSingleObject(h, 5000);
+            return;
+        }
+    }
+}
 
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
@@ -47,11 +93,11 @@ pub fn spawn() {
         .spawn();
 }
 
-/// Guard mode: wait for `pid`, restart LastDesk if it ended unexpectedly.
+/// Guard mode: wait for `pid`, restart LastDesk if it ended unexpectedly or froze.
 pub fn run(pid: u32) {
     unsafe {
-        let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else { return };
-        WaitForSingleObject(h, INFINITE);
+        let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, false, pid) else { return };
+        wait_or_end_frozen(h, pid);
         let _ = CloseHandle(h);
     }
     // Give a clean exit a moment to finish writing its marker.

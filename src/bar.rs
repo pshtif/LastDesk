@@ -53,7 +53,7 @@ fn tip_font(scale: f32) -> HFONT {
     unsafe { ui::font((12.5 * scale) as i32, false) }
 }
 
-fn show_tip(text: &str, anchor: POINT, scale: f32, above: bool) {
+pub(crate) fn show_tip(text: &str, anchor: POINT, scale: f32, above: bool) {
     if text.trim().is_empty() {
         return;
     }
@@ -128,7 +128,30 @@ unsafe fn measure(dc: HDC, s: &str) -> (i32, i32) {
     (r.right - r.left, r.bottom - r.top)
 }
 
-fn hide_tip() {
+/// Space between the date and the time (logical pixels).
+const CLOCK_GAP: f32 = 6.0;
+
+/// The clock's width: the widest date this week can have and the time, with the same padding
+/// as the bar's other items (fixed, so it doesn't change width from day to day).
+fn clock_width(scale: f32) -> i32 {
+    let s = |v: f32| (v * scale).round() as i32;
+    unsafe {
+        let dc = GetDC(None);
+        let f_text = ui::font(s(13.0), false);
+        let f_num = ui::font(s(13.0), true);
+        let old = SelectObject(dc, f_text);
+        let date = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].iter().map(|d| measure(dc, &format!("{d} 28.12.")).0).max().unwrap_or(0);
+        SelectObject(dc, f_num);
+        let (time, _) = measure(dc, "00:00");
+        SelectObject(dc, old);
+        let _ = DeleteObject(f_text);
+        let _ = DeleteObject(f_num);
+        ReleaseDC(None, dc);
+        date + s(CLOCK_GAP) + time + s(8.0) * 2
+    }
+}
+
+pub(crate) fn hide_tip() {
     let hwnd = TIP.with(|t| t.borrow().0);
     if !hwnd.is_invalid() {
         unsafe {
@@ -206,6 +229,8 @@ pub enum Hit {
     Plugin(usize),
     Window(isize),
     TrayIcon(usize),
+    /// The chevron: the hidden tray icons.
+    TrayMore,
     Tray,
     Privacy,
     Network,
@@ -244,8 +269,12 @@ pub struct Bar {
     /// Pinned apps without a window in this bar: (index into config.launchers, rect).
     pub pins: Vec<(usize, RECT)>,
     pub buttons: Vec<Button>,
-    /// Tray icons shown in this bar: (owner hwnd, uid, rect).
+    /// Tray icons shown in this bar (the ones not hidden): (owner hwnd, uid, rect).
     pub tray_icons: Vec<(u32, u32, RECT)>,
+    /// The chevron that opens the hidden tray icons (zero width when none are hidden).
+    pub tray_more: RECT,
+    /// A tray icon being pressed / dragged (to reorder, or to hide it).
+    pub tray_drag: Option<TrayDrag>,
     pub tray: RECT,
     /// Microphone / camera in-use icons (zero width when nothing is in use).
     pub privacy: RECT,
@@ -272,6 +301,15 @@ pub struct Bar {
     pub drag: Option<BarDrag>,
     /// We set this monitor's work area ourselves (Windows ignored the app bar); undo on exit.
     pub forced_work: bool,
+}
+
+pub struct TrayDrag {
+    pub hwnd: u32,
+    pub uid: u32,
+    pub key: String,
+    /// Where it was pressed (screen).
+    pub down: POINT,
+    pub active: bool,
 }
 
 pub struct BarDrag {
@@ -427,27 +465,32 @@ fn place_window_ex(class: windows::core::PCWSTR, title: windows::core::PCWSTR, w
         if from == work {
             return;
         }
-        // Step 1: move it over and let it rescale itself for the new monitor's DPI.
-        let _ = SetWindowPos(h, None, work.left, work.top, 0, 0, FLAGS | SWP_NOSIZE);
-        let mut moved = RECT::default();
-        let _ = GetWindowRect(h, &mut moved);
-        let k = (moved.right - moved.left) as f32 / (cur.right - cur.left).max(1) as f32;
-        // Step 2: place it in the same relative spot, per axis.
-        let axis = |c0: i32, c1: i32, f0: i32, f1: i32, t0: i32, t1: i32, size: i32| -> (i32, i32) {
-            let (g0, g1) = (c0 - f0, f1 - c1);
-            if g0.abs() <= 2 && g1.abs() <= 2 {
-                (t0, t1 - t0) // fills that axis
-            } else if (g0 - g1).abs() <= 4 {
-                (t0 + (t1 - t0 - size) / 2, size) // centred
-            } else if g0 < g1 {
-                (t0 + (g0 as f32 * k) as i32, size)
-            } else {
-                (t1 - (g1 as f32 * k) as i32 - size, size)
-            }
-        };
-        let (x, w) = axis(cur.left, cur.right, from.left, from.right, work.left, work.right, moved.right - moved.left);
-        let (y, hgt) = axis(cur.top, cur.bottom, from.top, from.bottom, work.top, work.bottom, moved.bottom - moved.top);
-        let _ = SetWindowPos(h, None, x, y, w, hgt, FLAGS);
+        // Moving it waits for the shell app that owns it: done on its worker (see foreign.rs).
+        let hk = h.0 as isize;
+        crate::foreign::run(h, move || {
+            let h = HWND(hk as *mut _);
+            // Step 1: move it over and let it rescale itself for the new monitor's DPI.
+            let _ = SetWindowPos(h, None, work.left, work.top, 0, 0, FLAGS | SWP_NOSIZE);
+            let mut moved = RECT::default();
+            let _ = GetWindowRect(h, &mut moved);
+            let k = (moved.right - moved.left) as f32 / (cur.right - cur.left).max(1) as f32;
+            // Step 2: place it in the same relative spot, per axis.
+            let axis = |c0: i32, c1: i32, f0: i32, f1: i32, t0: i32, t1: i32, size: i32| -> (i32, i32) {
+                let (g0, g1) = (c0 - f0, f1 - c1);
+                if g0.abs() <= 2 && g1.abs() <= 2 {
+                    (t0, t1 - t0) // fills that axis
+                } else if (g0 - g1).abs() <= 4 {
+                    (t0 + (t1 - t0 - size) / 2, size) // centred
+                } else if g0 < g1 {
+                    (t0 + (g0 as f32 * k) as i32, size)
+                } else {
+                    (t1 - (g1 as f32 * k) as i32 - size, size)
+                }
+            };
+            let (x, w) = axis(cur.left, cur.right, from.left, from.right, work.left, work.right, moved.right - moved.left);
+            let (y, hgt) = axis(cur.top, cur.bottom, from.top, from.bottom, work.top, work.bottom, moved.bottom - moved.top);
+            let _ = SetWindowPos(h, None, x, y, w, hgt, FLAGS);
+        });
     }
 }
 
@@ -512,6 +555,9 @@ impl Bar {
         }
         if let Some(i) = self.tray_icons.iter().position(|(_, _, r)| contains(r, x, y)) {
             return Hit::TrayIcon(i);
+        }
+        if contains(&self.tray_more, x, y) {
+            return Hit::TrayMore;
         }
         if contains(&self.tray, x, y) {
             return Hit::Tray;
@@ -675,6 +721,8 @@ impl App {
                 pins: Vec::new(),
                 buttons: Vec::new(),
                 tray_icons: Vec::new(),
+                tray_more: RECT::default(),
+                tray_drag: None,
                 tray: RECT::default(),
                 privacy: RECT::default(),
                 kbd: RECT::default(),
@@ -912,7 +960,8 @@ impl App {
         let align = self.config.align;
         let tray_host = crate::tray::active();
         let tray_on = self.taskbar_hidden && !tray_host;
-        let icons = if tray_host { crate::tray::icons() } else { Vec::new() };
+        let (icons, hidden_icons) = if tray_host { crate::tray::split(&self.config.tray_hidden, &self.config.tray_order) } else { (Vec::new(), Vec::new()) };
+        crate::trayflyout::refresh(&self.config.tray_hidden, &self.config.tray_order);
         for bi in 0..self.bars.len() {
             let m = self.bars[bi].mon;
             if m >= self.mons.len() {
@@ -970,7 +1019,7 @@ impl App {
             } else {
                 RECT { left: x, top: 0, right: x, bottom: 0 }
             };
-            let right_w = s(150.0);
+            let right_w = clock_width(b.scale);
             let batt_w = s(64.0);
             b.clock = RECT { left: w - pad - right_w, top: s(3.0), right: w - pad, bottom: h - s(3.0) };
             b.battery = RECT { left: b.clock.left - batt_w, top: s(3.0), right: b.clock.left - s(4.0), bottom: h - s(3.0) };
@@ -1000,13 +1049,21 @@ impl App {
             let mut tray_icons: Vec<(u32, u32, RECT)> = icons
                 .iter()
                 .rev()
-                .map(|(hw, uid, _, _)| {
+                .map(|it| {
                     ix -= iw;
-                    (*hw, *uid, RECT { left: ix, top: s(3.0), right: ix + iw, bottom: h - s(3.0) })
+                    (it.hwnd, it.uid, RECT { left: ix, top: s(3.0), right: ix + iw, bottom: h - s(3.0) })
                 })
                 .collect();
             tray_icons.reverse();
             b.tray_icons = tray_icons;
+            // The chevron, when some are hidden (or while one is dragged: somewhere to drop it).
+            let more_w = s(24.0);
+            b.tray_more = if tray_host && (!hidden_icons.is_empty() || b.tray_drag.as_ref().is_some_and(|d| d.active)) {
+                ix -= more_w;
+                RECT { left: ix, top: s(3.0), right: ix + more_w, bottom: h - s(3.0) }
+            } else {
+                RECT { left: ix, top: 0, right: ix, bottom: 0 }
+            };
             b.tray = if tray_on { RECT { left: ix - s(32.0), top: s(3.0), right: ix - s(4.0), bottom: h - s(3.0) } } else { RECT { left: ix, top: 0, right: ix, bottom: 0 } };
             let start_x = x + s(10.0);
             let avail = (b.tray.left - s(10.0) - start_x).max(0);
@@ -1253,25 +1310,43 @@ impl App {
             // Tray icons (drawn from the live list: icons can change between refreshes).
             if !b.tray_icons.is_empty() {
                 let cur = crate::tray::icons();
+                // A dragged one leaves its place empty (the ghost follows the cursor).
+                let dragged = b.tray_drag.as_ref().filter(|d| d.active).map(|d| (d.hwnd, d.uid));
                 for (i, (hw, uid, r)) in b.tray_icons.iter().enumerate() {
-                    if b.hover == Hit::TrayIcon(i) {
+                    if dragged == Some((*hw, *uid)) {
+                        continue;
+                    }
+                    if b.hover == Hit::TrayIcon(i) && dragged.is_none() {
                         ui::fill_round(mem, *r, s(6.0), hover_bg);
                     }
-                    if let Some((_, _, icon, _)) = cur.iter().find(|c| c.0 == *hw && c.1 == *uid) {
+                    if let Some(it) = cur.iter().find(|c| c.hwnd == *hw && c.uid == *uid) {
                         let sz = s(16.0);
-                        let _ = DrawIconEx(mem, r.left + (r.right - r.left - sz) / 2, (h - sz) / 2, *icon, sz, sz, 0, None, DI_NORMAL);
+                        let _ = DrawIconEx(mem, r.left + (r.right - r.left - sz) / 2, (h - sz) / 2, it.icon, sz, sz, 0, None, DI_NORMAL);
                     }
                 }
             }
 
-            // Tray: ^ brings up the Windows taskbar with its notification area.
+            // Chevrons, pointing where their panel opens (back once it's open).
+            let up = |open: bool| (b.edge == crate::config::Edge::Bottom) != open;
+            let chevron = |c: bool| if c { "\u{E70E}" } else { "\u{E70D}" };
+            let f_chev = ui::icon_font(s(12.0));
+            // The hidden tray icons.
+            if b.tray_more.right > b.tray_more.left {
+                if b.hover == Hit::TrayMore || crate::trayflyout::is_open() {
+                    ui::fill_round(mem, b.tray_more, s(6.0), hover_bg);
+                }
+                let mut r = b.tray_more;
+                ui::draw_text(mem, chevron(up(crate::trayflyout::is_open())), &mut r, ui::TEXT, f_chev);
+            }
+            // Without our own tray: brings up the Windows taskbar with its notification area.
             if b.tray.right > b.tray.left {
                 if b.hover == Hit::Tray {
                     ui::fill_round(mem, b.tray, s(6.0), hover_bg);
                 }
                 let mut r = b.tray;
-                ui::draw_text(mem, "^", &mut r, ui::TEXT, f_num);
+                ui::draw_text(mem, chevron(up(false)), &mut r, ui::TEXT, f_chev);
             }
+            let _ = DeleteObject(f_chev);
 
             // Network and volume icons. Wi-Fi bars are drawn over a dim full fan, like Windows.
             let f_icon = ui::icon_font(s(16.0));
@@ -1437,9 +1512,16 @@ impl App {
             let day = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][(t.wDayOfWeek as usize) % 7];
             let date = format!("{day} {}.{}.", t.wDay, t.wMonth);
             let time = format!("{:02}:{:02}", t.wHour, t.wMinute);
-            let mut dr = RECT { right: b.clock.left + (b.clock.right - b.clock.left) * 55 / 100, ..b.clock };
+            // Date and time side by side, centred together.
+            let old_f = SelectObject(mem, f_text);
+            let (dw, _) = measure(mem, &date);
+            SelectObject(mem, f_num);
+            let (tw, _) = measure(mem, &time);
+            SelectObject(mem, old_f);
+            let left = (b.clock.left + b.clock.right - (dw + s(CLOCK_GAP) + tw)) / 2;
+            let mut dr = RECT { left, right: left + dw, ..b.clock };
             ui::draw_text(mem, &date, &mut dr, ui::MUTED, f_text);
-            let mut tr = RECT { left: dr.right, ..b.clock };
+            let mut tr = RECT { left: left + dw + s(CLOCK_GAP), right: left + dw + s(CLOCK_GAP) + tw, ..b.clock };
             ui::draw_text(mem, &time, &mut tr, ui::TEXT, f_num);
 
             let _ = DeleteObject(f_num);
@@ -1616,6 +1698,106 @@ impl App {
         }
     }
 
+    /// A pressed tray icon moved: past a few pixels it's dragged (a ghost follows the cursor,
+    /// and the chevron shows as a place to drop it). Returns false when no tray icon is pressed.
+    fn tray_drag_move(&mut self, i: usize) -> bool {
+        let b = &mut self.bars[i];
+        let Some(d) = b.tray_drag.as_mut() else { return false };
+        if !d.active {
+            let at = cursor();
+            let th = (5.0 * b.scale) as i32;
+            if (at.x - d.down.x).abs() <= th && (at.y - d.down.y).abs() <= th {
+                return true;
+            }
+            d.active = true;
+            let icon = crate::tray::icons().into_iter().find(|it| it.hwnd == d.hwnd && it.uid == d.uid).map(|it| it.icon);
+            let scale = b.scale;
+            hide_tip();
+            crate::trayflyout::ghost(icon, scale);
+            self.bars_refresh();
+            unsafe {
+                let _ = InvalidateRect(self.bars[i].hwnd, None, false);
+            }
+        }
+        crate::trayflyout::ghost_move();
+        true
+    }
+
+    /// A bar on screen.
+    fn bar_screen(&self, i: usize) -> RECT {
+        let b = &self.bars[i];
+        RECT { left: b.rect.left, top: b.rect.top, right: b.rect.right, bottom: b.rect.top + b.height() }
+    }
+
+    fn bar_at(&self, at: POINT) -> Option<usize> {
+        (0..self.bars.len()).find(|i| {
+            let r = self.bar_screen(*i);
+            !self.bars[*i].fs && at.x >= r.left && at.x < r.right && at.y >= r.top && at.y < r.bottom
+        })
+    }
+
+    /// A tray icon dragged from a bar was dropped at `at`: on the chevron, the panel or off
+    /// the bars it's hidden; elsewhere on a bar it takes the place it was dropped in.
+    fn tray_drop(&mut self, key: &str, at: POINT) {
+        let on_panel = crate::trayflyout::screen_rect().is_some_and(|r| at.x >= r.left && at.x < r.right && at.y >= r.top && at.y < r.bottom);
+        match self.bar_at(at) {
+            Some(t) if !on_panel => {
+                let b = &self.bars[t];
+                if contains(&b.tray_more, at.x - b.rect.left, at.y - b.rect.top) {
+                    self.tray_hide(key);
+                } else {
+                    self.tray_place(t, key, at.x);
+                }
+            }
+            _ => self.tray_hide(key),
+        }
+        // The chevron shown only for the drag goes away again.
+        self.bars_refresh();
+    }
+
+    /// A hidden icon dragged out of the panel was dropped at `at`: pinned to the bar there.
+    pub(crate) fn tray_pin_at(&mut self, key: &str, at: POINT) {
+        if let Some(t) = self.bar_at(at) {
+            self.tray_place(t, key, at.x);
+        }
+    }
+
+    fn tray_hide(&mut self, key: &str) {
+        if !self.config.tray_hidden.iter().any(|k| k == key) {
+            self.config.tray_hidden.push(key.to_string());
+            let _ = crate::config::save(&self.config);
+        }
+        self.bars_refresh();
+    }
+
+    /// Shown in the bars, at the place `x` (screen) in bar `t`.
+    fn tray_place(&mut self, t: usize, key: &str, x: i32) {
+        let (shown, _) = crate::tray::split(&self.config.tray_hidden, &self.config.tray_order);
+        let b = &self.bars[t];
+        let x = x - b.rect.left;
+        let mut keys: Vec<String> = Vec::new();
+        let mut at = 0;
+        for (it, (_, _, r)) in shown.iter().zip(&b.tray_icons) {
+            if it.key == key {
+                continue;
+            }
+            if (r.left + r.right) / 2 < x {
+                at += 1;
+            }
+            keys.push(it.key.clone());
+        }
+        keys.insert(at.min(keys.len()), key.to_string());
+        for k in &self.config.tray_order {
+            if !keys.contains(k) {
+                keys.push(k.clone());
+            }
+        }
+        self.config.tray_order = keys;
+        self.config.tray_hidden.retain(|k| k != key);
+        let _ = crate::config::save(&self.config);
+        self.bars_refresh();
+    }
+
     fn bar_index(&self, hwnd: HWND) -> Option<usize> {
         self.bars.iter().position(|b| b.hwnd == hwnd)
     }
@@ -1625,6 +1807,15 @@ impl App {
         crate::preview::hide();
         let Some(i) = self.bar_index(hwnd) else { return };
         let b = &mut self.bars[i];
+        if let Hit::TrayIcon(t) = b.hit(x, y) {
+            let (hw, uid, _) = b.tray_icons[t];
+            let Some(key) = crate::tray::icons().into_iter().find(|it| it.hwnd == hw && it.uid == uid).map(|it| it.key) else { return };
+            b.tray_drag = Some(TrayDrag { hwnd: hw, uid, key, down: cursor(), active: false });
+            unsafe {
+                SetCapture(hwnd);
+            }
+            return;
+        }
         let (key, pin, left) = match b.hit(x, y) {
             Hit::Window(k) => (k, false, b.buttons.iter().find(|bt| bt.hwnd == k).map(|bt| bt.rect.left).unwrap_or(x)),
             Hit::Launcher(li) => (li as isize, true, b.pins.iter().find(|(l, _)| *l == li).map(|(_, r)| r.left).unwrap_or(x)),
@@ -1641,6 +1832,9 @@ impl App {
     /// (icons and their windows) are one group, other windows another; an item moves
     /// within its own group.
     fn bar_drag_move(&mut self, i: usize, x: i32) -> bool {
+        if self.tray_drag_move(i) {
+            return true;
+        }
         let b = &mut self.bars[i];
         let Some(d) = b.drag.as_mut() else { return false };
         d.x = x;
@@ -1684,6 +1878,18 @@ impl App {
     /// Left button up. Returns true if it ended a drag (so it's not a click).
     pub fn bar_drag_end(&mut self, hwnd: HWND) -> bool {
         let Some(i) = self.bar_index(hwnd) else { return false };
+        if let Some(d) = self.bars[i].tray_drag.take() {
+            unsafe {
+                let _ = ReleaseCapture();
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            if !d.active {
+                return false;
+            }
+            crate::trayflyout::ghost(None, 1.0);
+            self.tray_drop(&d.key, cursor());
+            return true;
+        }
         let Some(d) = self.bars[i].drag.take() else { return false };
         unsafe {
             let _ = ReleaseCapture();
@@ -1837,16 +2043,24 @@ impl App {
                 if middle {
                     let _ = PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0));
                 } else if GetForegroundWindow() == h && !IsIconic(h).as_bool() {
-                    let _ = ShowWindow(h, SW_MINIMIZE);
+                    crate::foreign::minimize(h);
                 } else {
                     // Works for elevated windows (Task Manager) too, and restores minimized ones.
-                    SwitchToThisWindow(h, true);
+                    crate::foreign::activate(h);
                 }
             },
             Hit::TrayIcon(t) => {
                 let (hw, uid, _) = self.bars[i].tray_icons[t];
                 hide_tip();
                 crate::tray::click(hw, uid, if middle { crate::tray::Click::Middle } else { crate::tray::Click::Left }, cursor());
+            }
+            Hit::TrayMore if !middle => {
+                hide_tip();
+                let b = &self.bars[i];
+                let anchor = RECT { left: b.rect.left + b.tray_more.left, right: b.rect.left + b.tray_more.right, ..self.bar_screen(i) };
+                let mon = self.monitors.get(b.mon).map(|m| m.rect).unwrap_or(b.rect);
+                let (_, hidden) = crate::tray::split(&self.config.tray_hidden, &self.config.tray_order);
+                crate::trayflyout::toggle(b.hwnd, anchor, b.edge == crate::config::Edge::Bottom, b.scale, mon, hidden);
             }
             Hit::Tray if !middle => {
                 crate::taskbar::peek();
@@ -1896,6 +2110,7 @@ impl App {
 }
 
 pub unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let _in = crate::hang::enter("bar", msg);
     let xy = || ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
     match msg {
         WM_PAINT => {
@@ -2084,9 +2299,9 @@ fn window_menu(k: isize, m: usize) {
         match cmd {
             CMD_MINRESTORE => {
                 if minimized {
-                    SwitchToThisWindow(h, true);
+                    crate::foreign::activate(h);
                 } else {
-                    let _ = ShowWindow(h, SW_MINIMIZE);
+                    crate::foreign::minimize(h);
                 }
             }
             CMD_PIN => {

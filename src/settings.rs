@@ -220,7 +220,13 @@ fn gather() -> Config {
             .join("\n"),
         lines(ID_RULES),
     );
-    config::parse(&text)
+    let mut c = config::parse(&text);
+    // Not edited here either (dragged in the bar): kept as they are.
+    if let Some((hidden, order)) = with_app(|a| (a.config.tray_hidden.clone(), a.config.tray_order.clone())) {
+        c.tray_hidden = hidden;
+        c.tray_order = order;
+    }
+    c
 }
 
 fn set_status(text: String, ok: bool) {
